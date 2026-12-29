@@ -1,17 +1,18 @@
 # J1939 CAN Message Decoder (C)
 
-A command-line tool written in C that decodes SAE J1939 CAN messages into readable engineering values like engine speed, coolant temperature, and oil pressure.
+A command-line tool written in C that decodes SAE J1939 CAN messages into readable engineering values like engine speed, coolant temperature, and oil pressure, and decodes DM1 diagnostic trouble codes, including multi-frame fault messages.
 
-The decoder reads a log file of CAN messages (`log.txt`), one message per line. For each message it pulls the PGN, source address, and priority out of the 29-bit label, looks up every signal defined for that PGN, and prints the scaled values.
+The decoder reads a log file of CAN messages (`log.txt`), one message per line. For each message it pulls the priority, PGN, source address, and (for PDU1 messages) destination address out of the 29-bit label, then either decodes the signals defined for that PGN, decodes a DM1 fault message, or collects transport protocol packets and reassembles them.
 
 ## Repository contents
 
 | File | Description |
 |---|---|
-| `decoder_v3.c` | Current version: reads and decodes a full log file |
+| `decoder_v4.c` | Current version: adds PDU1/PDU2, DM1 fault codes, and multi-frame reassembly |
+| `decoder_v3.c` | Earlier version: reads and decodes a full log file |
 | `decoder_v2.c` | Earlier version: table-driven decoder with typed input |
 | `decoder_v1.c` | First version: hard-coded decoding for three signals |
-| `log.txt` | Sample log with 15 test messages covering every feature |
+| `log.txt` | Sample log with 28 test messages covering every feature |
 | `SIGNAL_KEY.md` | Reference for every supported signal, source address, and priority |
 
 ## Features
@@ -21,7 +22,10 @@ The decoder reads a log file of CAN messages (`log.txt`), one message per line. 
 - **Table-driven design:** signal definitions live in a lookup table, so adding a signal means adding one row, with no new decoding logic
 - Handles 1-, 2-, and 4-byte signals using J1939 byte order (smallest byte first)
 - Decodes every signal in a message at once (e.g. one ET1 message gives coolant, fuel, and oil temperature)
-- Extracts source address and priority from the label
+- Extracts priority, source address, and full 18-bit PGN from the label
+- **PDU1/PDU2 handling:** for PDU1 messages (PF < 0xF0), the PS byte is read as a destination address instead of part of the PGN
+- **DM1 decoding:** lamp status (MIL, Red Stop, Amber Warning, Protect) plus SPN, FMI, and occurrence count for every active fault
+- **Multi-frame reassembly:** collects transport protocol BAM (EC00) and data packets (EB00), tracked separately per source address, so DM1s with several faults decode correctly even when two ECUs send at once
 - Reports **"Not Available"** when a signal's bytes are all `0xFF`
 - Reports **"Unknown Message"** for PGNs not in the table
 - Accepts data bytes with or without spaces (`78 FF FF ...` or `78FFFF...`)
@@ -31,11 +35,11 @@ The decoder reads a log file of CAN messages (`log.txt`), one message per line. 
 Requires a C compiler such as GCC. Keep `log.txt` in the same folder as the program.
 
 ```bash
-gcc decoder_v3.c -o decoder
+gcc decoder_v4.c -o decoder
 ./decoder
 ```
 
-No compiler handy? Paste `decoder_v3.c` into an online compiler such as onlinegdb.com and add `log.txt` as a second file in the project.
+No compiler handy? Paste `decoder_v4.c` into an online compiler such as onlinegdb.com and add `log.txt` as a second file in the project.
 
 ## Log file format
 
@@ -53,22 +57,40 @@ Input (from `log.txt`):
 ```
 18FEEE00 78 64 00 2E FF FF FF FF
 0CF00400 FF FF FF 80 25 FF FF FF
-18FECA00 FF FF FF FF FF FF FF FF
+18EA00F9 E5 FE 00 FF FF FF FF FF
+1CECFF00 20 0E 00 02 FF CA FE 00
+1CEBFF00 01 04 FF 6E 00 00 01 BE
+1CEBFF00 02 00 02 03 E7 0A 0D 02
 ```
 
 Output:
 ```
-[Source Address: 00 | Priority: 6]
+[PGN: FEEE | Source: 00 | Priority: 6]
 Coolant Temp: 80.0 C
 Fuel Temp: 60.0 C
 Oil Temp: 95.0 C
 
-[Source Address: 00 | Priority: 3]
+[PGN: F004 | Source: 00 | Priority: 3]
 Engine Speed: 1200.0 RPM
 
-[Source Address: 00 | Priority: 6]
+[PGN: EA00 | Source: F9 | Destination: 00 | Priority: 6]
 
 Unknown Message.
+
+[PGN: EC00 | Source: 00 | Destination: FF | Priority: 7]
+BAM: PGN FECA coming, 14 bytes in 2 packets
+
+[PGN: EB00 | Source: 00 | Destination: FF | Priority: 7]
+Packet 1 of 2
+
+[PGN: EB00 | Source: 00 | Destination: FF | Priority: 7]
+Packet 2 of 2
+
+[Reassembled PGN: FECA | Source: 00 | 14 bytes]
+Lamps: MIL Off | Red Stop Off | Amber On | Protect Off
+Fault 1: SPN 110 | FMI 0 | OC 1
+Fault 2: SPN 190 | FMI 2 | OC 3
+Fault 3: SPN 2791 | FMI 13 | OC 2
 ```
 
 ## How it works
@@ -92,23 +114,32 @@ J1939 is the standard that defines what each label and each byte means, so any t
 
 ### 2. Breaking down the label
 
-The 29-bit label packs three fields together:
+The 29-bit label packs these fields together:
 
-```
- 0C       F004      00
- │         │        │
- │         │        └── Source address: which ECU sent it
- │         └─────────── PGN (Parameter Group Number): which message it is
- └───────────────────── Priority (top 3 bits) + reserved bits
-```
+| Priority | Reserved | Data Page | PF (PDU Format) | PS (PDU Specific) | Source |
+|---|---|---|---|---|---|
+| 3 bits | 1 bit | 1 bit | 8 bits | 8 bits | 8 bits |
+
+For `0CF00400`: priority 3, reserved/data page 0, PF `F0`, PS `04`, source `00`.
 
 The decoder pulls each field out with a **shift** (slide the bits right) and a **mask** (keep only the bits you want):
 
 | Field | Code | How it works | Result |
 |---|---|---|---|
-| PGN | `(label >> 8) & 0xFFFF` | Shift right 8 bits to drop the source, then keep the bottom 16 bits | `F004` |
 | Source | `label & 0xFF` | Already at the bottom, so keep the last 8 bits | `00` |
+| PS | `(label >> 8) & 0xFF` | Drop the source, keep 8 bits | `04` |
+| PF | `(label >> 16) & 0xFF` | Drop PS and source, keep 8 bits | `F0` |
+| Reserved + data page | `(label >> 24) & 0x3` | Drop PF, PS, source, keep 2 bits | `0` |
 | Priority | `(label >> 26) & 0x7` | Shift the top 3 bits down to the bottom, then keep 3 bits | `3` |
+
+**Building the PGN (PDU1 vs PDU2).** PF decides what PS means:
+
+| PF | Type | PS means | PGN |
+|---|---|---|---|
+| < `F0` | PDU1 | Destination address (`FF` = everyone) | data page + PF + `00` |
+| ≥ `F0` | PDU2 | Part of the PGN (always broadcast) | data page + PF + PS |
+
+So `0CF00400` (PF `F0`) is PDU2 → PGN `F004`. But `18EA03F9` (PF `EA`) is PDU1 → PGN `EA00`, sent to destination `03`. Without this check, the decoder would wrongly read it as PGN `EA03`.
 
 Priority comes from the first byte in binary: `0x0C` = `000 011 00`. The first 3 bits are unused (the label is 29 bits stored in 32), the next 3 bits (`011` = 3) are the priority, and the last 2 are reserved/data-page bits.
 
@@ -181,25 +212,69 @@ Engine Speed: 1200.0 RPM
 
 If no row matches the PGN, the program prints "Unknown Message."
 
+### 8. DM1 fault messages (PGN FECA)
+
+DM1 doesn't fit the lookup table, because its values are split at the bit level, so it gets its own function, `decodeDM1()`.
+
+Layout: 2 lamp bytes, then 4 bytes per active fault.
+
+**Lamp byte** (byte 1): four lamps, 2 bits each: MIL | Red Stop | Amber Warning | Protect. `00` = off, `01` = on, `11` = not available.
+
+**Each fault** (4 bytes b0–b3):
+
+| Field | Code | Bits |
+|---|---|---|
+| SPN (what failed) | `b0 \| (b1 << 8) \| ((b2 >> 5) << 16)` | 19 |
+| FMI (how it failed) | `b2 & 0x1F` | 5 |
+| OC (times it happened) | `b3 & 0x7F` | 7 |
+
+Example: `6E 00 00 01` → SPN 110 (coolant temp), FMI 0 (too high), OC 1.
+
+Special cases: all `FF` → "No fault data"; SPN 0 + FMI 0 → "No active faults."
+
+A single frame has room for one fault. More than one fault means the DM1 is longer than 8 bytes and is sent with the transport protocol.
+
+### 9. Multi-frame messages (transport protocol BAM)
+
+A message longer than 8 bytes is sent as:
+
+1. **A BAM** (PGN `EC00`, byte 1 = `0x20`) announcing the size (bytes 2–3), number of packets (byte 4), and the **real PGN** (bytes 6–8, e.g. `FECA`).
+2. **Data packets** (PGN `EB00`): byte 1 is the sequence number, bytes 2–8 are 7 bytes of the real message.
+
+The decoder keeps one `TransportSession` per source address (`sessions[256]`). Each packet is copied into that sender's buffer at `(sequence − 1) × 7`. When every packet has arrived, the buffer is trimmed to the BAM's size and passed to `decodeDM1()`. Keeping sessions per source means two ECUs sending multi-frame messages at the same time don't get their packets mixed.
+
+Packets with no BAM, bad sequence numbers, and oversized BAMs are ignored.
+
 ## Testing
 
-The included `log.txt` holds 15 test messages. Running the decoder on it exercises every feature. Expected values were worked out by hand and match the program's output.
+The included `log.txt` holds 28 test messages. Running the decoder on it exercises every feature. Expected values were worked out by hand and match the program's output.
 
 | Line(s) | Case | Expected |
 |---|---|---|
 | 1–8 | Every signal in the table | All 10 signals decode to their hand-calculated values |
 | 9 | Partial availability | Coolant 50.0 C; Fuel and Oil Not Available |
 | 10 | All bytes `0xFF` | All three ET1 signals Not Available |
-| 11 | Unknown PGN (`0xFECA`, DM1) | Unknown Message |
+| 11 | DM1, all `0xFF` | Lamps N/A, No fault data |
 | 12 | Different source, same PGN | Same values as line 1, Source Address 03 |
 | 13 | No-space input | Same values as line 1 |
 | 14 | Minimum raw values | Coolant -40.0 C, Fuel -40.0 C, Oil -273.0 C |
 | 15 | 2-byte signal all `0xFF` | Engine Speed: Not Available |
+| 16 | PDU1 request to engine | PGN EA00, Destination 00 |
+| 17 | PDU1 request to everyone | PGN EA00, Destination FF |
+| 18 | PDU1 address claim | PGN EE00, Destination FF |
+| 19 | Single-frame DM1 | Amber on; SPN 110, FMI 0, OC 1 |
+| 20 | Single-frame DM1 | Red Stop on; SPN 177, FMI 0, OC 1 |
+| 21 | DM1, no faults | No active faults |
+| 22–27 | Two multi-frame DM1s (sources 00 and 03), packets interleaved | Source 00: SPN 110/190/2791; Source 03: SPN 177 and 520192 |
+| 28 | Data packet with no BAM | Ignored |
 
 ## Known limitations
 
-- Only data page 0 PGNs are supported (16-bit PGN mask).
-- PDU1 (destination-specific) PGNs aren't handled yet.
+- Only BAM transport is handled. Peer-to-peer transport (RTS/CTS) is skipped.
+- Only DM1 is decoded after reassembly; other multi-frame PGNs are reassembled but not decoded.
+- The lamp flash byte (DM1 byte 2) and the SPN conversion method (CM) bit aren't decoded.
+- SPN and FMI are shown as numbers. There's no lookup of SPN names yet.
+- No timeout on transport sessions, so an incomplete multi-frame message stays open until the next BAM from that source.
 - Error-indicator values (e.g. `0xFE`) and physically impossible readings aren't flagged yet.
 - Input validation is minimal. A malformed line in the log file can throw off the lines after it.
 - The log file name is fixed (`log.txt`).
@@ -209,8 +284,10 @@ The included `log.txt` holds 15 test messages. Running the decoder on it exercis
 - [x] v1: hard-coded decoding for three signals
 - [x] v2: table-driven decoder, availability and unknown-message handling
 - [x] v3: source address, priority, and reading messages from a log file
-- [ ] PDU1/PDU2 handling and full 18-bit PGNs
-- [ ] DM1 diagnostic trouble code decoding (SPN, FMI, occurrence count)
+- [x] v4: PDU1/PDU2 handling and full 18-bit PGNs
+- [x] v4: DM1 diagnostic trouble code decoding (lamps, SPN, FMI, occurrence count)
+- [x] v4: multi-frame DM1 via transport protocol (BAM) reassembly
+- [ ] SPN name lookup for fault codes
 - [ ] Python version using `python-can` and `cantools` with a J1939 DBC file
 
 ## References
@@ -220,4 +297,5 @@ Signal definitions are based on the public SAE J1939-71 application layer. See [
 ## Author
 
 Shanetonio Martin Jr.
+
 Mathematics & Computer Engineering, Virginia State University
